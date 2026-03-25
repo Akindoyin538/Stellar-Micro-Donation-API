@@ -289,6 +289,89 @@ class WalletService {
 
     return result;
   }
+
+  /**
+   * Sponsor a trustline reserve for a wallet so it can hold a non-XLM asset
+   * without needing to hold the extra 0.5 XLM base reserve itself.
+   *
+   * Requires SPONSOR_SECRET to be configured in the environment.
+   * The wallet's encryptedSecret must be stored (used to co-sign the trustline op).
+   *
+   * @param {string} walletId  - Wallet ID
+   * @param {string} asset     - Asset in "CODE:ISSUER" format
+   * @param {string} accountSecret - Secret key of the wallet account (must co-sign)
+   * @returns {Promise<{transactionId: string, ledger: number, sponsored: true, asset: string}>}
+   * @throws {ValidationError} If SPONSOR_SECRET is not configured or asset is invalid
+   * @throws {NotFoundError} If wallet not found
+   */
+  async sponsorTrustline(walletId, asset, accountSecret) {
+    const wallet = this.getWalletById(walletId);
+
+    if (!process.env.SPONSOR_SECRET) {
+      throw new ValidationError('SPONSOR_SECRET is not configured', null, ERROR_CODES.INVALID_REQUEST);
+    }
+    if (!this.stellarService) {
+      throw new ValidationError('Stellar service not available', null, ERROR_CODES.SERVICE_UNAVAILABLE);
+    }
+    if (!asset || !asset.includes(':')) {
+      throw new ValidationError('Asset must be in "CODE:ISSUER" format', null, ERROR_CODES.INVALID_REQUEST);
+    }
+    if (!accountSecret) {
+      throw new ValidationError('accountSecret is required to co-sign the trustline operation', null, ERROR_CODES.MISSING_REQUIRED_FIELD);
+    }
+
+    const result = await this.stellarService.sponsorTrustline(
+      process.env.SPONSOR_SECRET,
+      accountSecret,
+      asset
+    );
+
+    // Track the sponsored trustline in wallet metadata
+    const existing = wallet.sponsoredTrustlines || [];
+    Wallet.update(walletId, {
+      sponsoredTrustlines: [...existing, { asset, transactionId: result.transactionId, createdAt: new Date().toISOString(), revoked: false }]
+    });
+
+    return { ...result, asset };
+  }
+
+  /**
+   * Revoke the platform's sponsorship of a trustline reserve.
+   *
+   * The account must have sufficient XLM balance (≥ 0.5 XLM) to cover the
+   * trustline reserve after sponsorship is removed, otherwise the call is rejected.
+   *
+   * @param {string} walletId - Wallet ID
+   * @param {string} asset    - Asset in "CODE:ISSUER" format
+   * @returns {Promise<{transactionId: string, ledger: number, revoked: true, asset: string}>}
+   * @throws {ValidationError} If SPONSOR_SECRET is not configured
+   * @throws {NotFoundError} If wallet or trustline sponsorship not found
+   * @throws {BusinessLogicError} If account balance is insufficient
+   */
+  async revokeTrustlineSponsorship(walletId, asset) {
+    const wallet = this.getWalletById(walletId);
+
+    if (!process.env.SPONSOR_SECRET) {
+      throw new ValidationError('SPONSOR_SECRET is not configured', null, ERROR_CODES.INVALID_REQUEST);
+    }
+    if (!this.stellarService) {
+      throw new ValidationError('Stellar service not available', null, ERROR_CODES.SERVICE_UNAVAILABLE);
+    }
+
+    const result = await this.stellarService.revokeTrustlineSponsorship(
+      process.env.SPONSOR_SECRET,
+      wallet.address,
+      asset
+    );
+
+    // Update tracking record
+    const trustlines = (wallet.sponsoredTrustlines || []).map(tl =>
+      tl.asset === asset ? { ...tl, revoked: true, revokedAt: new Date().toISOString() } : tl
+    );
+    Wallet.update(walletId, { sponsoredTrustlines: trustlines });
+
+    return { ...result, asset };
+  }
 }
 
 module.exports = WalletService;

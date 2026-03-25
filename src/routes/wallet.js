@@ -88,7 +88,6 @@ const walletPublicKeySchema = validateSchema({
  * POST /wallets
  * Create a new wallet with metadata. Auto-funds via Friendbot on testnet.
  */
-router.post('/', checkPermission(PERMISSIONS.WALLETS_CREATE), walletCreateSchema, async (req, res) => {
 router.post('/', payloadSizeLimiter(ENDPOINT_LIMITS.wallet), checkPermission(PERMISSIONS.WALLETS_CREATE), walletCreateSchema, async (req, res, next) => {
   try {
     const { address, label, ownerName, sponsored } = req.body;
@@ -335,6 +334,72 @@ router.patch('/:id/limits', requireAdmin(), async (req, res, next) => {
     });
 
     res.json({ success: true, data: updated });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * POST /wallets/:id/trustlines
+ * Sponsor a trustline reserve for a wallet so it can hold a non-XLM asset
+ * without needing to hold the extra 0.5 XLM base reserve.
+ * Body: { asset: "CODE:ISSUER", accountSecret: "<secret>" }
+ */
+router.post('/:id/trustlines', checkPermission(PERMISSIONS.WALLETS_UPDATE), walletIdSchema, async (req, res, next) => {
+  try {
+    const { asset, accountSecret } = req.body;
+    const result = await walletService.sponsorTrustline(req.params.id, asset, accountSecret);
+
+    await AuditLogService.log({
+      category: AuditLogService.CATEGORY.WALLET_OPERATION,
+      action: 'TRUSTLINE_SPONSORED',
+      severity: AuditLogService.SEVERITY.HIGH,
+      result: 'SUCCESS',
+      userId: req.user && req.user.id,
+      requestId: req.id,
+      ipAddress: req.ip,
+      resource: `/wallets/${req.params.id}/trustlines`,
+      details: { walletId: req.params.id, asset }
+    });
+
+    res.status(201).json({ success: true, data: result });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * DELETE /wallets/:id/trustlines/:asset/sponsorship
+ * Revoke the platform's sponsorship of a trustline reserve.
+ * :asset is URL-encoded "CODE:ISSUER" (e.g. USDC%3AGA5Z...)
+ * Revocation is blocked when the account balance is insufficient to cover the reserve.
+ */
+const trustlineRevocationSchema = validateSchema({
+  params: {
+    fields: {
+      id: { type: 'integerString', required: true },
+      asset: { type: 'string', required: true },
+    },
+  },
+});
+router.delete('/:id/trustlines/:asset/sponsorship', checkPermission(PERMISSIONS.WALLETS_UPDATE), trustlineRevocationSchema, async (req, res, next) => {
+  try {
+    const asset = decodeURIComponent(req.params.asset);
+    const result = await walletService.revokeTrustlineSponsorship(req.params.id, asset);
+
+    await AuditLogService.log({
+      category: AuditLogService.CATEGORY.WALLET_OPERATION,
+      action: 'TRUSTLINE_SPONSORSHIP_REVOKED',
+      severity: AuditLogService.SEVERITY.HIGH,
+      result: 'SUCCESS',
+      userId: req.user && req.user.id,
+      requestId: req.id,
+      ipAddress: req.ip,
+      resource: `/wallets/${req.params.id}/trustlines/${req.params.asset}/sponsorship`,
+      details: { walletId: req.params.id, asset }
+    });
+
+    res.json({ success: true, data: result });
   } catch (error) {
     next(error);
   }

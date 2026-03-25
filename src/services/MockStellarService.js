@@ -1331,6 +1331,108 @@ class MockStellarService extends StellarServiceInterface {
   }
 
   /**
+   * Sponsor a trustline reserve for an account so it can hold a non-XLM asset
+   * without needing to hold the extra 0.5 XLM base reserve itself.
+   *
+   * @param {string} sponsorSecret - Secret key of the sponsoring account
+   * @param {string} accountSecret - Secret key of the account receiving the trustline
+   * @param {string} asset         - Asset string in "CODE:ISSUER" format
+   * @param {string} [limit]       - Trust limit (ignored in mock)
+   * @returns {Promise<{transactionId: string, ledger: number, sponsored: true}>}
+   */
+  async sponsorTrustline(sponsorSecret, accountSecret, asset) {
+    await this._simulateNetworkDelay();
+    this._checkRateLimit();
+    this._simulateFailure();
+    this._validateSecretKey(sponsorSecret);
+    this._validateSecretKey(accountSecret);
+
+    const sponsorPublic = this._secretToPublic(sponsorSecret);
+    const accountPublic = this._secretToPublic(accountSecret);
+
+    if (!this.wallets.has(sponsorPublic)) {
+      throw new NotFoundError('Sponsor account not found', ERROR_CODES.WALLET_NOT_FOUND);
+    }
+    if (!this.wallets.has(accountPublic)) {
+      throw new NotFoundError('Account not found', ERROR_CODES.WALLET_NOT_FOUND);
+    }
+
+    if (!asset || !asset.includes(':')) {
+      throw new ValidationError('Asset must be in "CODE:ISSUER" format', null, ERROR_CODES.INVALID_REQUEST);
+    }
+
+    if (!this.trustlinesSponsorships) this.trustlinesSponsorships = new Map();
+    const key = `${accountPublic}:${asset}`;
+    if (this.trustlinesSponsorships.has(key)) {
+      throw new BusinessLogicError(ERROR_CODES.TRANSACTION_FAILED, 'Trustline sponsorship already exists for this asset');
+    }
+
+    this.trustlinesSponsorships.set(key, {
+      sponsor: sponsorPublic,
+      account: accountPublic,
+      asset,
+      revokedAt: null,
+      createdAt: new Date().toISOString(),
+    });
+
+    const txId = crypto.randomBytes(32).toString('hex');
+    const ledger = Math.floor(Math.random() * 1000000) + 1000000;
+    return { transactionId: txId, ledger, sponsored: true };
+  }
+
+  /**
+   * Revoke the sponsorship of a trustline reserve.
+   *
+   * @param {string} sponsorSecret  - Secret key of the current sponsor
+   * @param {string} accountPublic  - Public key of the account
+   * @param {string} asset          - Asset string in "CODE:ISSUER" format
+   * @returns {Promise<{transactionId: string, ledger: number, revoked: true}>}
+   */
+  async revokeTrustlineSponsorship(sponsorSecret, accountPublic, asset) {
+    await this._simulateNetworkDelay();
+    this._checkRateLimit();
+    this._simulateFailure();
+    this._validateSecretKey(sponsorSecret);
+    this._validatePublicKey(accountPublic);
+
+    const sponsorPublic = this._secretToPublic(sponsorSecret);
+    if (!this.wallets.has(sponsorPublic)) {
+      throw new NotFoundError('Sponsor account not found', ERROR_CODES.WALLET_NOT_FOUND);
+    }
+
+    if (!this.trustlinesSponsorships) this.trustlinesSponsorships = new Map();
+    const key = `${accountPublic}:${asset}`;
+    const record = this.trustlinesSponsorships.get(key);
+    if (!record) {
+      throw new NotFoundError('No trustline sponsorship found for this asset', ERROR_CODES.NOT_FOUND);
+    }
+    if (record.sponsor !== sponsorPublic) {
+      throw new BusinessLogicError(ERROR_CODES.TRANSACTION_FAILED, 'Trustline is not sponsored by this sponsor');
+    }
+    if (record.revokedAt) {
+      throw new BusinessLogicError(ERROR_CODES.TRANSACTION_FAILED, 'Trustline sponsorship already revoked');
+    }
+
+    // Verify the account has sufficient balance to cover the reserve after revocation.
+    // Stellar requires 0.5 XLM per trustline entry as base reserve.
+    const wallet = this.wallets.get(accountPublic);
+    const balance = wallet ? parseFloat(wallet.balance) : 0;
+    const TRUSTLINE_RESERVE = 0.5;
+    if (balance < TRUSTLINE_RESERVE) {
+      throw new BusinessLogicError(
+        ERROR_CODES.INSUFFICIENT_BALANCE,
+        `Account balance (${balance} XLM) is insufficient to cover the 0.5 XLM trustline reserve after sponsorship revocation`
+      );
+    }
+
+    record.revokedAt = new Date().toISOString();
+
+    const txId = crypto.randomBytes(32).toString('hex');
+    const ledger = Math.floor(Math.random() * 1000000) + 1000000;
+    return { transactionId: txId, ledger, revoked: true };
+  }
+
+  /**
    * Derive a mock public key from a secret key (deterministic for test consistency).
    * @private
    */

@@ -856,6 +856,109 @@ class StellarService extends StellarServiceInterface {
   }
 
   /**
+   * Sponsor a trustline reserve for an account so it can hold a non-XLM asset
+   * without needing to hold the extra 0.5 XLM base reserve itself.
+   *
+   * The transaction structure is:
+   *   1. BeginSponsoringFutureReserves (source = sponsor, sponsoredId = account)
+   *   2. ChangeTrust                   (source = account, asset, limit)
+   *   3. EndSponsoringFutureReserves   (source = account)
+   *
+   * Both the sponsor and the account must sign.
+   *
+   * @param {string} sponsorSecret    - Secret key of the sponsoring account
+   * @param {string} accountSecret    - Secret key of the account receiving the trustline
+   * @param {string} asset            - Asset string in "CODE:ISSUER" format (e.g. "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN")
+   * @param {string} [limit='922337203685.4775807'] - Trust limit (defaults to max)
+   * @returns {Promise<{transactionId: string, ledger: number, sponsored: true}>}
+   */
+  async sponsorTrustline(sponsorSecret, accountSecret, asset, limit = '922337203685.4775807') {
+    return StellarErrorHandler.wrap(async () => {
+      const sponsorKeypair = StellarSdk.Keypair.fromSecret(sponsorSecret);
+      const accountKeypair = StellarSdk.Keypair.fromSecret(accountSecret);
+
+      const [assetCode, assetIssuer] = asset.split(':');
+      if (!assetCode || !assetIssuer) {
+        throw new Error('Asset must be in "CODE:ISSUER" format');
+      }
+      const stellarAsset = new StellarSdk.Asset(assetCode, assetIssuer);
+
+      const sponsorAccount = await this._executeWithRetry(
+        () => this.server.loadAccount(sponsorKeypair.publicKey()),
+        'loadSponsorForTrustline'
+      );
+
+      const tx = new StellarSdk.TransactionBuilder(sponsorAccount, {
+        fee: this.baseFee,
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(StellarSdk.Operation.beginSponsoringFutureReserves({
+          sponsoredId: accountKeypair.publicKey(),
+        }))
+        .addOperation(StellarSdk.Operation.changeTrust({
+          asset: stellarAsset,
+          limit,
+          source: accountKeypair.publicKey(),
+        }))
+        .addOperation(StellarSdk.Operation.endSponsoringFutureReserves({
+          source: accountKeypair.publicKey(),
+        }))
+        .setTimeout(30)
+        .build();
+
+      tx.sign(sponsorKeypair);
+      tx.sign(accountKeypair);
+
+      const result = await this._submitTransactionWithNetworkSafety(tx);
+      return { transactionId: result.hash, ledger: result.ledger, sponsored: true };
+    }, 'sponsorTrustline');
+  }
+
+  /**
+   * Revoke the sponsorship of a trustline reserve.
+   *
+   * After revocation the account must hold its own 0.5 XLM reserve for the trustline.
+   * This call will be rejected by the network if the account's balance would fall
+   * below the new minimum reserve requirement — callers should verify balance first.
+   *
+   * @param {string} sponsorSecret   - Secret key of the current sponsor
+   * @param {string} accountPublic   - Public key of the account whose trustline sponsorship is revoked
+   * @param {string} asset           - Asset string in "CODE:ISSUER" format
+   * @returns {Promise<{transactionId: string, ledger: number, revoked: true}>}
+   */
+  async revokeTrustlineSponsorship(sponsorSecret, accountPublic, asset) {
+    return StellarErrorHandler.wrap(async () => {
+      const sponsorKeypair = StellarSdk.Keypair.fromSecret(sponsorSecret);
+
+      const [assetCode, assetIssuer] = asset.split(':');
+      if (!assetCode || !assetIssuer) {
+        throw new Error('Asset must be in "CODE:ISSUER" format');
+      }
+      const stellarAsset = new StellarSdk.Asset(assetCode, assetIssuer);
+
+      const sponsorAccount = await this._executeWithRetry(
+        () => this.server.loadAccount(sponsorKeypair.publicKey()),
+        'loadSponsorForTrustlineRevoke'
+      );
+
+      const tx = new StellarSdk.TransactionBuilder(sponsorAccount, {
+        fee: this.baseFee,
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(StellarSdk.Operation.revokeTrustlineSponsorship({
+          account: accountPublic,
+          asset: stellarAsset,
+        }))
+        .setTimeout(30)
+        .build();
+
+      tx.sign(sponsorKeypair);
+      const result = await this._submitTransactionWithNetworkSafety(tx);
+      return { transactionId: result.hash, ledger: result.ledger, revoked: true };
+    }, 'revokeTrustlineSponsorship');
+  }
+
+  /**
    * Claim a claimable balance.
    *
    * @param {Object} params
